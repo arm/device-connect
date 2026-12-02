@@ -690,3 +690,57 @@ class TestRegisterStartupJitter:
         # Exactly one sleep (the jitter) — registry reply succeeded on
         # the first try so the retry-backoff sleep doesn't fire.
         mock_sleep.assert_awaited_once_with(1.23)
+
+
+class _BusyDriver(StubDriver):
+    busy = False
+
+    @property
+    def status(self):
+        if self.busy:
+            return DeviceStatus(location="lab", availability="busy", busy_score=1.0)
+        return DeviceStatus(location="lab")
+
+
+class TestHeartbeatPropagatesStatus:
+    """Heartbeats must carry the driver's live status, not the init snapshot."""
+
+    async def _first_beat(self, rt):
+        rt.messaging = AsyncMock()
+        rt.messaging.is_connected = True
+        published = []
+
+        async def publish(subj, data):
+            published.append(json.loads(data))
+            raise asyncio.CancelledError
+
+        rt.messaging.publish = publish
+        with pytest.raises(asyncio.CancelledError):
+            await rt._heartbeat_loop()
+        return published[0]
+
+    @pytest.mark.asyncio
+    async def test_busy_driver_status_in_heartbeat(self):
+        drv = _BusyDriver()
+        rt = DeviceRuntime(driver=drv, device_id="busy-1", messaging_urls=["nats://localhost:4222"])
+        drv.busy = True
+        beat = await self._first_beat(rt)
+        assert beat["availability"] == "busy"
+        assert beat["busy_score"] == 1.0
+        assert "ts" in beat and isinstance(beat["ts"], float)
+
+    @pytest.mark.asyncio
+    async def test_provider_overrides_driver_status(self):
+        drv = _BusyDriver()
+        drv.busy = True
+        rt = DeviceRuntime(driver=drv, device_id="busy-2", messaging_urls=["nats://localhost:4222"])
+        rt.set_heartbeat_provider(lambda: {"availability": "available"})
+        beat = await self._first_beat(rt)
+        assert beat["availability"] == "available"
+
+    @pytest.mark.asyncio
+    async def test_unset_defaults_not_sent(self):
+        rt = DeviceRuntime(driver=StubDriver(), device_id="idle-1", messaging_urls=["nats://localhost:4222"])
+        beat = await self._first_beat(rt)
+        assert "availability" not in beat
+        assert beat["location"] == "lab"
