@@ -1096,6 +1096,26 @@ class DeviceRuntime:
                     delay = min(delay * 2, 30)
 
 
+    def _live_driver_status(self) -> dict:
+        """Return the fields the driver's *current* ``status`` explicitly sets.
+
+        ``self.status`` is a snapshot taken at construction, so without this
+        the registry would keep advertising e.g. ``availability="available"``
+        after the driver became busy. Only explicitly-set, non-None fields are
+        included so unset defaults never clobber explicit ``status=`` overrides.
+        ``ts`` is excluded: the heartbeat carries its own timestamp.
+        """
+        if self._driver is None:
+            return {}
+        try:
+            live = self._driver.status
+            data = live.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+        except Exception as e:
+            self._logger.warning("Driver status read error: %s", e)
+            return {}
+        data.pop("ts", None)
+        return data
+
     async def _heartbeat_loop(self) -> None:
         """Emit heartbeat events at regular intervals, re-registering if needed."""
 
@@ -1106,6 +1126,7 @@ class DeviceRuntime:
             # Build heartbeat payload
             beat = {"device_id": self.device_id, "ts": time.time()}
             self._logger.debug(f"Heartbeat loop iteration, beat={beat}")
+            beat.update(self._live_driver_status())
             if self._heartbeat_provider:
                 try:
                     beat.update(self._heartbeat_provider())
