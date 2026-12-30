@@ -14,10 +14,8 @@ fabric, no FastMCP server.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from typing import Callable
 
 import pytest
@@ -74,16 +72,6 @@ class _FakeSession:
 
     async def send_resource_updated(self, uri) -> None:
         self.updated.append(str(uri))
-
-
-@contextlib.contextmanager
-def _request_ctx_with_session(session: _FakeSession):
-    """Push a fake request context so manager.subscribe() can grab the session."""
-    token = es.request_ctx.set(SimpleNamespace(session=session))
-    try:
-        yield
-    finally:
-        es.request_ctx.reset(token)
 
 
 # ── URI helpers ───────────────────────────────────────────────────────
@@ -161,8 +149,7 @@ async def test_subscribe_then_event_notifies_session() -> None:
     session = _FakeSession()
     uri = es.uri_for_device("pi-desk")
 
-    with _request_ctx_with_session(session):
-        await mgr.subscribe(uri)
+    await mgr.subscribe(uri, session)
 
     # One fabric subscription was created with the right subject pattern.
     assert "device-connect.alice.pi-desk.event.>" in msg.subs
@@ -190,10 +177,8 @@ async def test_two_sessions_one_device_share_a_fabric_sub() -> None:
     s1, s2 = _FakeSession(), _FakeSession()
     uri = es.uri_for_device("pi-desk")
 
-    with _request_ctx_with_session(s1):
-        await mgr.subscribe(uri)
-    with _request_ctx_with_session(s2):
-        await mgr.subscribe(uri)
+    await mgr.subscribe(uri, s1)
+    await mgr.subscribe(uri, s2)
 
     # Still only one fabric subscription.
     assert len(msg.subs) == 1
@@ -215,21 +200,17 @@ async def test_unsubscribe_releases_fabric_sub_when_last_subscriber_leaves() -> 
     s1, s2 = _FakeSession(), _FakeSession()
     uri = es.uri_for_device("pi-desk")
 
-    with _request_ctx_with_session(s1):
-        await mgr.subscribe(uri)
-    with _request_ctx_with_session(s2):
-        await mgr.subscribe(uri)
+    await mgr.subscribe(uri, s1)
+    await mgr.subscribe(uri, s2)
 
     fabric = msg.subs["device-connect.alice.pi-desk.event.>"][1]
 
     # First unsubscribe: fabric sub stays alive.
-    with _request_ctx_with_session(s1):
-        await mgr.unsubscribe(uri)
+    await mgr.unsubscribe(uri, s1)
     assert not fabric.unsubscribed
 
     # Second unsubscribe: fabric sub is torn down.
-    with _request_ctx_with_session(s2):
-        await mgr.unsubscribe(uri)
+    await mgr.unsubscribe(uri, s2)
     assert fabric.unsubscribed
 
     # Subsequent events reach no one.
@@ -255,8 +236,7 @@ async def test_subscribe_to_unrelated_uri_is_a_noop() -> None:
     mgr = es.EventSubscriptionManager(msg, tenant="alice")
     session = _FakeSession()
 
-    with _request_ctx_with_session(session):
-        await mgr.subscribe("file:///something/else")
+    await mgr.subscribe("file:///something/else", session)
 
     assert msg.subs == {}
     assert session.updated == []
@@ -358,8 +338,7 @@ async def test_wait_for_event_resolves_dispatch_to_wait_race() -> None:
 
     # Pre-warm the fabric subscription so events flow into the ring.
     s = _FakeSession()
-    with _request_ctx_with_session(s):
-        await mgr.subscribe(es.uri_for_device("pi-desk"))
+    await mgr.subscribe(es.uri_for_device("pi-desk"), s)
 
     # Worker fires work_done BEFORE the wait call.
     await msg.fire(
@@ -419,8 +398,7 @@ async def test_wait_for_event_ring_buffer_skips_non_matching() -> None:
     msg = _FakeMessagingClient()
     mgr = es.EventSubscriptionManager(msg, tenant="alice")
     s = _FakeSession()
-    with _request_ctx_with_session(s):
-        await mgr.subscribe(es.uri_for_device("pi-desk"))
+    await mgr.subscribe(es.uri_for_device("pi-desk"), s)
 
     # Two events: a target work_done first, then an unrelated progress.
     await msg.fire(
@@ -465,8 +443,7 @@ async def test_wait_for_event_keeps_fabric_sub_when_session_still_subscribed() -
     session = _FakeSession()
     uri = es.uri_for_device("pi-desk")
 
-    with _request_ctx_with_session(session):
-        await mgr.subscribe(uri)
+    await mgr.subscribe(uri, session)
     fabric = msg.subs["device-connect.alice.pi-desk.event.>"][1]
 
     await mgr.wait_for_event("pi-desk", timeout=0.05)  # times out

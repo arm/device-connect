@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from typing import Optional
 
 from device_connect_edge.messaging import create_client
@@ -396,6 +397,10 @@ class MCPBridgeServer:
         low = self._mcp._mcp_server
         event_subs = self._event_subs
 
+        if not hasattr(low, "subscribe_resource"):
+            self._register_subscription_handlers_v2()
+            return
+
         @low.subscribe_resource()
         async def _on_subscribe(uri):
             await event_subs.subscribe(str(uri))
@@ -404,10 +409,75 @@ class MCPBridgeServer:
         async def _on_unsubscribe(uri):
             await event_subs.unsubscribe(str(uri))
 
+    def _register_subscription_handlers_v2(self) -> None:
+        """Wire subscriptions on mcp 2.x, which dropped the decorators.
+
+        Clients on protocol <= 2025-11-25 send resources/subscribe; newer ones
+        open a subscriptions/listen stream, which FastMCP serves from its own
+        bus, so device events have to be published there.
+        """
+        import anyio
+        from mcp.types import EmptyResult, SubscribeRequestParams, UnsubscribeRequestParams
+
+        mcp = self._mcp
+        event_subs = self._event_subs
+        low = mcp._mcp_server
+
+        # mcp 2.x builds a new ServerSession per request, so it can't identify
+        # the subscriber. stdio serves a single client: keep its first session.
+        client_session = None
+
+        async def _on_subscribe(ctx, params):
+            nonlocal client_session
+            client_session = client_session or ctx.session
+            await event_subs.subscribe(params.uri, client_session)
+            return EmptyResult()
+
+        async def _on_unsubscribe(ctx, params):
+            if client_session is not None:
+                await event_subs.unsubscribe(params.uri, client_session)
+            return EmptyResult()
+
+        low.add_request_handler("resources/subscribe", SubscribeRequestParams, _on_subscribe)
+        low.add_request_handler("resources/unsubscribe", UnsubscribeRequestParams, _on_unsubscribe)
+
+        listen = low.get_request_handler("subscriptions/listen")
+        if listen is None:  # FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN=false
+            return
+
+        class _ListenBus:
+            """Session stand-in that publishes to every listen stream."""
+
+            async def send_resource_updated(self, uri):
+                await mcp.notify_resource_updated(uri)
+
+        bus = _ListenBus()
+        open_streams: Counter[str] = Counter()
+
+        async def _on_listen(ctx, params):
+            uris = set(params.notifications.resource_subscriptions or ())
+            open_streams.update(uris)
+            try:
+                for uri in uris:
+                    await event_subs.subscribe(uri, bus)
+                return await listen.handler(ctx, params)
+            finally:
+                # The stream normally ends by cancellation; still clean up.
+                with anyio.CancelScope(shield=True):
+                    for uri in uris:
+                        open_streams[uri] -= 1
+                        if not open_streams[uri]:
+                            del open_streams[uri]
+                            await event_subs.unsubscribe(uri, bus)
+
+        low.add_request_handler("subscriptions/listen", listen.params_type, _on_listen)
+
     def _enable_subscribe_capability(self) -> None:
-        """Advertise resources.subscribe=True; the MCP SDK hardcodes False otherwise."""
+        """Advertise resources.subscribe=True; mcp 1.x hardcodes False otherwise."""
         assert self._mcp is not None
         low = self._mcp._mcp_server
+        if not hasattr(low, "subscribe_resource"):
+            return  # mcp 2.x derives it from the registered handlers
         original = low.get_capabilities
 
         def patched(notification_options, experimental_capabilities):

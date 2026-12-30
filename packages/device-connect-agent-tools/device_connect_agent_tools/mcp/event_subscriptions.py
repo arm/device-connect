@@ -30,8 +30,8 @@ from pydantic import AnyUrl
 # `mcp.server.*` here would break collection of any test that touches
 # device_connect_agent_tools.mcp.* (because mcp/__init__.py eagerly imports
 # bridge, which imports this module). EventSubscriptionManager is only
-# instantiated by the bridge after its own fastmcp guard passes, so a runtime
-# AttributeError on request_ctx is a real bug — we re-raise it loudly.
+# instantiated by the bridge after its own fastmcp guard passes. request_ctx is
+# also gone in mcp 2.x, where the bridge passes the session in explicitly.
 try:
     from mcp.server.lowlevel.server import request_ctx
     _MCP_AVAILABLE = True
@@ -130,14 +130,17 @@ class EventSubscriptionManager:
         # the round-trip from the dispatcher.
         self._pinned: set[str] = set()
 
-    async def subscribe(self, uri: str) -> None:
-        """Handle an MCP ``resources/subscribe`` request."""
+    async def subscribe(self, uri: str, session: Optional[ServerSession] = None) -> None:
+        """Handle an MCP ``resources/subscribe`` request.
+
+        *session* defaults to the one in mcp 1.x's ambient request context.
+        """
         device_id = device_id_from_uri(uri)
         if device_id is None:
             logger.warning("subscribe: unrecognized URI %s", uri)
             return
         try:
-            session: ServerSession = request_ctx.get().session
+            session = session or request_ctx.get().session
         except LookupError:
             logger.error("subscribe: no active request context for %s", uri)
             return
@@ -148,13 +151,13 @@ class EventSubscriptionManager:
                 self._device_subs[device_id] = await self._start_fabric_sub(device_id)
         logger.info("MCP subscribe: device=%s session=%s", device_id, id(session))
 
-    async def unsubscribe(self, uri: str) -> None:
+    async def unsubscribe(self, uri: str, session: Optional[ServerSession] = None) -> None:
         """Handle an MCP ``resources/unsubscribe`` request."""
         device_id = device_id_from_uri(uri)
         if device_id is None:
             return
         try:
-            session: ServerSession = request_ctx.get().session
+            session = session or request_ctx.get().session
         except LookupError:
             return
 
