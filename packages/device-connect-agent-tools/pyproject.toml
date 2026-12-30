@@ -36,7 +36,8 @@ dependencies = [
 strands = ["strands-agents>=1.0"]
 langchain = ["langchain-core>=0.2"]
 claude = ["claude-agent-sdk>=0.1"]
-mcp = ["fastmcp>=1.0"]
+# The bridge uses the MCP 1.x resource subscription decorators and request_ctx.
+mcp = ["fastmcp>=1.0", "mcp<2"]
 predicate = ["device-connect-edge[predicate]"]
 dev = [
     "pytest>=8.0",
